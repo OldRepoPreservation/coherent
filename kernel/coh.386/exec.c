@@ -118,13 +118,12 @@ char	*envp[];
 		u.u_regl[DS] = SEG_286_UD  | R_USR;
 		segp = pp->p_segp[SISTEXT] = ssalloc(ip,SFTEXT,
 		  head.segs[SISTEXT].size);
-		if (!exsread(segp, ip, &head.segs[SISTEXT], 0)) {
+		if (!exsread(segp, ip, &head.segs[SISTEXT], 0))
 			goto out;
-		}
 		segp = ssalloc(ip,0,roundup +
 		  head.segs[SIPDATA].size + head.segs[SIBSS].size);
 		pp->p_segp[SIPDATA] = segp;
-		if (!exsread(segp,ip,&head.segs[SIPDATA],shrdsize)) {
+		if (!exsread(segp, ip, &head.segs[SIPDATA], shrdsize)) {
 			goto out;
 		}
 		head.segs[SIPDATA].size += roundup;
@@ -486,24 +485,6 @@ struct xecnode ** xlist;
 	}
 }
 
-/*
- * Given a segment `sp', read `ss' bytes from the inode `ip' starting
- * at seek address `sa' into offset `so' in the segment.
- *
- * Argument "shrdSz" is nonzero only when loading data for l.out -
- * need this because *shared* l.out's need PRVD to be aligned on the next
- * 16 byte boundary after the end of SHRD.  So we need to leave a hole
- * between SHRD and PRVD in this case.
- *
- * If "shrdSz" is nonzero, we want to:
- * 1.  Load "shrdSz" # of bytes.
- * 2.  Skip to the next higher 16-byte boundary in RAM.
- * 3.  Continue loading until
- *       (# of bytes loaded in step 1)
- *     + (# of bytes skipped in step 2)
- *     + (# of bytes loaded in step 3)
- *     = "xsp->size"
- */
 static SEG *
 exsread(sp, ip, xsp, shrdSz)
 register SEG *sp;
@@ -549,6 +530,7 @@ int shrdSz;
 		}
 	} else {	/* NOT shared l.out */
 		u.u_io.io_ioc = xsp->size;
+
 		sp->s_lrefc++;
 		iread(ip, &u.u_io);
 		sp->s_lrefc--;
