@@ -1,3 +1,5 @@
+int rpt_irpt;
+int busted;
 /*
  * This is a driver for Seagate ST01/ST02 scsi hard disk controllers.
  *
@@ -7,6 +9,9 @@
  *      make input buffer for commands dynamic (?)
  *
  * $Log:	/usr/src/sys/i8086/drv/RCS/ss.c,v $
+ * Revision 1.19	91/03/26  23:15:47	root
+ * Reads partition table in prototype code
+ * 
  * Revision 1.18	91/03/25  20:11:30	root
  * first raw read - disconnects
  * 
@@ -618,6 +623,8 @@ for (x = 0, irpted = 0; x < 100000L; x++)  if (irpted) break;
 static void ssintr()
 {
 	printf("@");
+	rpt_irpt=1;
+	wakeup(&rpt_irpt);
 }
 
 /*
@@ -625,13 +632,10 @@ static void ssintr()
  */
 static void sswatch()
 {
-	static int calls;
-
-	if (calls == 0)
-		printf("*");
-	calls++;
-	if (calls >= 60)
-		calls = 0;
+	printf("*");
+	busted = 1;
+	drvl[SCSI_MAJOR].d_time=0;
+	wakeup(&rpt_irpt);
 }
 
 /*
@@ -745,10 +749,27 @@ int s_id;
 	 * For test purposes only, try to read the partition table.
 	 */
 	if (retval) {
+int foo,fof;
+for (foo=0,fof=0;foo<100;){
+	rpt_irpt=0;
+	busted=0;
+	drvl[SCSI_MAJOR].d_time=1;
 		if (read_pt(s_id)) {
 			retval = 1;
-		} else
+		} else {
 			devmsg(dev, "Read Partition Table Failed");
+			break;
+		}
+foo++;
+	if (!rpt_irpt){
+		fof++;
+		if (fof>=3) {
+			printf("3 irq's lost\n");
+			break;
+		}
+	}
+} /*endfor*/
+printf("%d read_pt's\n",foo);
 	}
 #endif
 
@@ -816,13 +837,20 @@ int s_id;
 		int connected = 0;
 		uchar dat, csr;
 
-printf("Disconnected\n");
+printf("Disconnected ");
+{
+	int s;
+	s=sphi();
+	while(!rpt_irpt && !busted)
+		sleep(&rpt_irpt, CVBLKIO,IVBLKIO,SVBLKIO);
+	spl(s);
+}
 		for (tries = 0; tries < 10; tries++) {
 			csr = ffbyte(ss_csr);
 			if (csr & RS_SELECT) {
 				dat = ffbyte(ss_dat);
 				if (dat & HOST_ID) {
-printf("Reconnected\n");
+printf("%d tries Reconnected\n",tries);
 					connected = 1;
 					break;
 				} else {
@@ -968,8 +996,8 @@ int s_id;
 		| (RS_REQUEST|RS_CTRL_DATA|RS_MESSAGE)))
 			continue;
 
-		sfbyte(ss_csr, WC_ENABLE_SCSI);
 		sfbyte(ss_dat, MSG_IDENT_DC);
+		sfbyte(ss_csr, WC_ENABLE_SCSI | WC_ENABLE_IRPT);
 		ret = 1;
 	}
 
@@ -1098,7 +1126,6 @@ SSDUMP(ssp, "Command overrun");
 		} /* endswitch */
 	}
 	spl(s);
-SSDUMP(ssp, "cmd");
 	return (bus_timeout) ? 0 : 1 ;
 }
 /*
