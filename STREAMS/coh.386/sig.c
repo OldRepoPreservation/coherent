@@ -1,3 +1,4 @@
+/* $Header: /ker/coh.386/RCS/sig.c,v 2.9 93/10/29 00:55:36 nigel Exp Locker: nigel $ */
 /* (lgl-
  *	The information contained herein is a trade secret of Mark Williams
  *	Company, and  is confidential information.  It is provided  under a
@@ -12,25 +13,44 @@
  *	All rights reserved.
  -lgl) */
 /*
- * File:	coh.386/sig.c
- *
- * Purpose:	signal handling
- *
- * Revised: Tue May  4 11:59:15 1993 CDT
+ * $Log:	sig.c,v $
+ * Revision 2.9  93/10/29  00:55:36  nigel
+ * R98 (aka 4.2 Beta) prior to removing System Global memory
+ * 
+ * Revision 2.8  93/09/13  07:59:29  nigel
+ * Changed new core-file format to accomodate putting the file name into the
+ * dump for each segment, so now Steve can update 'db'.
+ * 
+ * Revision 2.7  93/09/02  18:08:05  nigel
+ * Prepare for DDI/DKI merge
+ * 
+ * Revision 2.6  93/08/25  12:45:39  nigel
+ * Update for new system of handling user flags register
+ * 
+ * Revision 2.5  93/08/19  03:26:46  nigel
+ * Nigel's r83 (Stylistic cleanup)
  */
 
-/*
- * ----------------------------------------------------------------------
- * Includes.
- */
-
+#include <common/__parith.h>
 #include <common/_limits.h>
 #include <common/_wait.h>
 #include <common/_gregset.h>
-#include <kernel/sigproc.h>
-
-#include <sys/coherent.h>
+#include <kernel/sig_lib.h>
+#include <kernel/proc_lib.h>
+#include <kernel/cred_lib.h>
+#include <kernel/reg.h>
 #include <sys/errno.h>
+#include <sys/file.h>
+#include <sys/cmn_err.h>
+#include <sys/cred.h>
+#include <stddef.h>
+
+#define	_KERNEL		1
+
+#include <kernel/trace.h>
+#include <kernel/reg.h>
+#include <sys/uproc.h>
+#include <sys/mmu.h>
 #include <sys/ino.h>
 #include <sys/inode.h>
 #include <sys/io.h>
@@ -38,42 +58,14 @@
 #include <sys/ptrace.h>
 #include <sys/sched.h>
 #include <sys/seg.h>
-#include <sys/file.h>
 #include <sys/core.h>
 
-
-/*
- * ----------------------------------------------------------------------
- * Definitions.
- *	Constants.
- *	Macros with argument lists.
- *	Typedefs.
- *	Enums.
- */
-
-/*
- * ----------------------------------------------------------------------
- * Functions.
- *	Import Functions.
- *	Export Functions.
- *	Local Functions.
- */
-void	curr_check_signals();
 int	ptset();
 void	sendsig();
-int	sigdump();
-__sigfunc_t	usigsys();
 
 static struct _fpstate * empack();
 static	int		ptret();
 
-/*
- * ----------------------------------------------------------------------
- * Global Data.
- *	Import Variables.
- *	Export Variables.
- *	Local Variables.
- */
 /*
  * Patchable variables.
  *
@@ -83,11 +75,11 @@ static	int		ptret();
  *
  * CATCH_SEGV can be patched to allow signal () to be used to catch the
  * SIGSEGV signal (). This is off by default because:
- *   i)	Experience has shown that kernel printf () messages being on by
+ *   i)	Experience has shown that kernel diagnostic messages being on by
  *	default is very useful for catching bugs.
  *  ii)	Certain extremely ill-behaved applications apparently catch SIGSEGV
  *	blindly as part of some catch-all behaviour, and when such faults
- *	happen have been known to loop generating kernel printf () output
+ *	happen have been known to loop generating kernel diagnostic output
  *	which bogs down the system unacceptably.
  * iii)	Turning the signal off to avoid ii) causes less actual disruption than
  *	leaving it on.
@@ -96,14 +88,32 @@ static	int		ptret();
  * SIGSEGV.
  */
 
-int	DUMP_TEXT = 0;
-int	DUMP_LIM=512*1024;
-int	CATCH_SEGV = 0;
+int		DUMP_TEXT = 0;
+off_t		DUMP_LIM = 512 * 1024;
+extern	unsigned char	CATCH_SEGV;
 
 /*
- * ----------------------------------------------------------------------
- * Code.
+ * Structure used for communication between parent and child.
  */
+
+struct ptrace {
+	int	 pt_req;		/* Request */
+	int	 pt_pid;		/* Process id */
+	caddr_t	 pt_addr;		/* Address */
+	int	 pt_data;		/* Data */
+	int	 pt_errs;		/* Error status */
+	int	 pt_rval;		/* Return value */
+	int	 pt_busy;		/* In use */
+	__DUMB_GATE	__pt_gate;		/* Gate */
+};
+
+#define	__GLOBAL_LOCK_PTRACE(pt, where) \
+		(__GATE_LOCK ((pt)->__pt_gate, "lock : ptrace " where))
+#define	__GLOBAL_UNLOCK_PTRACE(pt) \
+		(__GATE_UNLOCK ((pt)->__pt_gate))
+
+struct	ptrace	pts;			/* Ptrace structure */
+
 
 /*
  * Or an entire signal mask into the "hold" mask.
@@ -127,13 +137,140 @@ __sigset_t * mask;
 
 
 /*
+ * This function exists as a common internal method of generating a SIGCHLD.
+ */
+
+#if	__USE_PROTO__
+void generate_sigchld (__proc_t * parent, __CONST__ __proc_t * child)
+#else
+void
+generate_sigchld (parent, child)
+__proc_t      *	parent;
+__CONST__ __proc_t * child;
+#endif
+{
+	__siginfo_t	sigchld;
+
+	/*
+	 * Send parent a notification of our demise.
+	 */
+
+	sigchld.__si_signo = SIGCHLD;
+	sigchld.__si_errno = 0;
+	if (__WIFEXITED (child->p_exit)) {
+		sigchld.__si_code = __CLD_EXITED;
+		sigchld.__si_status = __WEXITSTATUS (child->p_exit);
+	} else {
+		sigchld.__si_code = __WCOREDUMP (child->p_exit) ? __CLD_DUMPED :
+								  __CLD_KILLED;
+		sigchld.__si_status = __WTERMSIG (child->p_exit);
+	}
+
+	sigchld.__si_pid = child->p_pid;
+	proc_send_signal (parent, & sigchld);
+}
+
+
+/*
+ * Here is the iteration function used below to find a zombie child process.
+ */
+
+#if	__USE_PROTO__
+__LOCAL__ int check_sigchld_iter (__proc_t * procp, __VOID__ * arg)
+#else
+__LOCAL__ int
+check_sigchld_iter (procp, arg)
+__proc_t      *	procp;
+__VOID__      *	arg;
+#endif
+{
+	/*
+	 * If we get here the driver function has found a child process of the
+	 * process passed in the extra argument. We check to see whether it is
+	 * a zombie... if so, remember it and bail out. We don't actually send
+	 * the signal in here because the process table is locked, we are good
+	 * citizens and just bail out instead.
+	 */
+
+	if (procp->p_state == PSDEAD) {
+		* ((__proc_t **) arg) = procp;
+		return 1;		/* stop looking */
+	}
+	return 0;			/* keep looking */
+}
+
+
+/*
+ * Here we scan the process table for zombie children of the current process
+ * so that we can send an extra SIGCHLD when necessary.
+ */
+
+#if	__USE_PROTO__
+void check_send_sigchld (__proc_t * parent)
+#else
+void
+check_send_sigchld (parent)
+__proc_t      *	parent;
+#endif
+{
+	__proc_t      *	child = NULL;
+
+	process_find_zombies (parent->p_pid, check_sigchld_iter, & child);
+
+	if (child != NULL)
+		generate_sigchld (parent, child);
+}
+
+
+/*
+ * According to the SVR4 man-pages for signal () and sigset (), using either
+ * of these calls to attach a signal-handling function prevents SIGCHLD from
+ * being generated when a child process is stopped or continued. It is not
+ * specified in the SVR4 Programmer's Reference Manual that using them in
+ * other ways enables this; for now, this is a one-way deal.
+ *
+ * Note that for sigset (), the SIG_HOLD case has already been disposed of.
+ */
+
+#if	__USE_PROTO__
+__LOCAL__ void suppress_job_sigchld (__CONST__ __sigaction_t * act)
+#else
+__LOCAL__ void
+suppress_job_sigchld (act)
+__CONST__ __sigaction_t * act;
+#endif
+{
+	/*
+	 * "If signal () or sigset () is used to set SIGCHLD's disposition to
+	 * a signal handler, SIGCHLD will not be sent when the calling
+	 * process's children are stopped or continued." Here, we set the
+	 * __SF_NOCLDSTOP flag if the a handler is attached.
+	 */
+
+	if (act->sa_handler != SIG_IGN || act->sa_handler != SIG_DFL)
+		curr_signal_misc (0, __SF_NOCLDSTOP);
+
+	/*
+	 * "If any of the above functions are used to set SIGCHLD's
+	 * disposition to SIG_IGN, the calling process's children will not
+	 * create zombie processes when they terminate." Here, we set the
+	 * __SF_NOCLDWAIT flag if the address of the handler is SIG_IGN, and
+	 * clear the flag otherwise.
+	 */
+
+	curr_signal_misc (__SF_NOCLDWAIT,
+			  act->sa_handler == SIG_IGN ? __SF_NOCLDWAIT : 0);
+}
+
+
+/*
  * Set up the action to be taken on a signal.
  */
 
-__sigfunc_t
+__sighand_t *
 usigsys (signal, func, regsetp)
 unsigned	signal;
-__sigfunc_t	func;
+__sighand_t   *	func;
 gregset_t     *	regsetp;
 {
 	int		sigtype;
@@ -144,25 +281,21 @@ gregset_t     *	regsetp;
 	sigtype = signal & ~ 0xFF;
 	signal &= 0xFF;
 
-#if 0
-	T_HAL(8, printf("[%d]sig(%d, %x) ", SELF->p_pid, signal, func));
-#endif
-
 	/*
 	 * Check the passed signal number. SIGKILL and SIGSTOP are not allowed
 	 * to be caught.
 	 */
 
 	/* Range check on 1-based signal number. */
-	if (signal <= 0 || signal > NSIG || signal == SIGSTOP ||
+	if (signal <= 0 || signal > _SIGNAL_MAX || signal == SIGSTOP ||
 	    signal == SIGKILL) {
-		u.u_error = EINVAL;
-		return;
+		set_user_error (EINVAL);
+		return (__sighand_t *) -1;
 	}
 
 	signal_action.sa_handler = func;
 	signal_action.sa_flags = 0;
-	__SIGSET_EMPTY (signal_action.sa_mask);
+	___SIGSET_SET (signal_action.sa_mask, 0);
 	func = 0;
 
 	curr_signal_mask (NULL, & signal_mask);
@@ -186,23 +319,16 @@ gregset_t     *	regsetp;
 
 	case 0:				/* signal () */
 		if (signal == SIGSEGV && CATCH_SEGV == 0) {
-			u.u_error = EINVAL;
+			set_user_error (EINVAL);
 			return 0;
 		}
-		u.u_sigreturn = (__sigfunc_t) regsetp->_i386._edx;
+		u.u_sigreturn = (__sighand_t *) regsetp->_i386._edx;
 
 		if (signal == SIGCHLD) {
-			/*
-			 * With signal (), the argument implicitly mangles the
-			 * SA_NOCLDWAIT flag. I have no idea whether the
-			 * SA_NOCLDSTOP flag is also implicitly affected, but
-			 * for now we leave it alone.
-			 */
-
-			curr_signal_misc (__SF_NOCLDWAIT,
-					  signal_action.sa_handler ==
-						SIG_IGN ? __SF_NOCLDWAIT : 0);
+			check_send_sigchld (SELF);
+			suppress_job_sigchld (& signal_action);
 		}
+
 		signal_action.sa_flags |= __SA_RESETHAND;
 		curr_signal_action (signal, & signal_action, & signal_action);
 
@@ -215,7 +341,7 @@ gregset_t     *	regsetp;
 		return signal_action.sa_handler;		
 
 	case SIGSET:
-		u.u_sigreturn = (__sigfunc_t) regsetp->_i386._edx;
+		u.u_sigreturn = (__sighand_t *) regsetp->_i386._edx;
 
 		if (__SIGSET_TSTMASK (signal_mask, signal, mask))
 			func = SIG_HOLD;
@@ -232,18 +358,10 @@ gregset_t     *	regsetp;
 			break;
 		}
 
-		if (signal == SIGCHLD) {
-			/*
-			 * With sigset (), the argument implicitly mangles the
-			 * SA_NOCLDWAIT flag. I have no idea whether the
-			 * SA_NOCLDSTOP flag is also implicitly affected, but
-			 * for now we leave it alone.
-			 */
 
-			curr_signal_misc (__SF_NOCLDWAIT,
-					  signal_action.sa_handler ==
-						SIG_IGN ? __SF_NOCLDWAIT : 0);
-		}
+		if (signal == SIGCHLD)
+			suppress_job_sigchld (& signal_action);
+
 		__SIGSET_CLRMASK (signal_mask, signal, mask);
 		__SIGSET_ADDMASK (signal_action.sa_mask, signal, mask);
 		curr_signal_action (signal, & signal_action, & signal_action);
@@ -259,6 +377,9 @@ gregset_t     *	regsetp;
 		 * already holding.
 		 */
 
+		if (signal == SIGCHLD)
+			check_send_sigchld (SELF);
+
 		__SIGSET_CLRMASK (signal_mask, signal, mask);
 		curr_signal_mask (& signal_mask, NULL);
 		(void) x_sleep ((char *) & u, prilo, slpriSigCatch,
@@ -266,13 +387,14 @@ gregset_t     *	regsetp;
 		return 0;
 
 	default:
-		u.u_error = SIGSYS;
+		set_user_error (SIGSYS);
 		return 0;
 	}
 
 	curr_signal_mask (& signal_mask, NULL);
 	return func;
 }
+
 
 /*
  * Send a signal to the process `pp'. This function is only valid for use with
@@ -282,22 +404,22 @@ gregset_t     *	regsetp;
 
 void
 sendsig(sig, pp)
-register unsigned sig;
-register PROC *pp;
+unsigned sig;
+PROC *pp;
 {
 	__siginfo_t	siginfo;
 
 #if 0
-	T_HAL(8, if (sig == SIGINT) printf("[%d]gets int ", pp->p_pid));
+	T_HAL(8, if (sig == SIGINT) cmn_err (CE_CONT, "[%d]gets int ", pp->p_pid));
 #else
-	T_HAL(8, printf ("[%d] sig=%d ", pp->p_pid, sig));
+	T_HAL(8, cmn_err (CE_CONT, "[%d] sig=%d ", pp->p_pid, sig));
 #endif
 
 	siginfo.__si_signo = sig;
 	siginfo.__si_code = 0;
 	siginfo.__si_errno = 0;
 	siginfo.__si_pid = SELF->p_pid;
-	siginfo.__si_uid = SELF->p_uid;
+	siginfo.__si_uid = SELF->p_credp->cr_uid;
 
 	proc_send_signal (pp, & siginfo);
 }
@@ -315,27 +437,212 @@ nondsig()
 
 
 /*
+ * Create a dump of ourselves onto the file `core'.
+ */
+
+static int
+sigdump (regsetp, signo)
+gregset_t     *	regsetp;
+int		signo;
+{
+	INODE *ip;
+	SR *srp;
+	SEG * sp;
+	int n;
+	struct {
+		struct ch_info	chInfo;
+		struct core_proc	cpInfo;
+	} x;
+	struct _fpstate * fpsp = empack ();
+	IO		io;
+	struct direct	dir;
+	long		ssize;
+	cred_t		fake_cred;
+
+	if ((SELF->p_flags & PFNDMP) != 0)
+		return 0;
+
+	/* Make the core with the real owners */
+
+	(void) cred_fake (& fake_cred, SELF->p_credp);
+
+	io.io_flag = 0;
+	if (ftoi ("core", 'c', IOSYS, & io, & dir, & fake_cred))
+		return 0;
+
+	if ((ip = u.u_cdiri) == NULL) {
+		if ((ip = imake (IFREG | 0644, (o_dev_t) 0, & io, & dir,
+				 & fake_cred)) == NULL)
+			return 0;
+	} else {
+		if ((ip->i_mode & IFMT) != IFREG ||
+		    iaccess (ip, IPW, & fake_cred) == 0 ||
+		    getment (ip->i_dev, 1) == NULL) {
+			idetach (ip);
+			return 0;
+		}
+		itruncate (ip);
+	}
+
+	set_user_error (0);
+
+
+	/*
+	 * Write core file header
+	 */
+
+	x.chInfo.ch_magic = CORE_MAGIC;
+	x.chInfo.ch_info_len = sizeof (x);
+
+	/*
+	 * Fill in the extra ersatz core-file stuff. Getting the FP state is
+	 * ridiculously complex, so we wave the rubber chickens cut'n'pasted
+	 * from elsewhere.
+	 */
+
+	x.cpInfo.cp_registers = * regsetp;
+	x.cpInfo.cp_signal_number = signo;
+
+	if (rdNdpUser ()) {
+		if (! rdNdpSaved ()) {
+			ndpSave (& u.u_ndpCon);
+			wrNdpSaved (1);
+		}
+		x.cpInfo.cp_floating_point = u.u_ndpCon.fpstate;
+
+		ndpRestore (& u.u_ndpCon);
+		wrNdpSaved (0);
+	} else if (fpsp)
+		ukcopy (& x.cpInfo.cp_floating_point, fpsp, sizeof (* fpsp));
+	else
+		memset (& x.cpInfo.cp_floating_point, 0, sizeof (* fpsp));
+
+	/*
+	 * Debug stuff is not yet fully implemented.
+	 */
+
+	memset (& x.cpInfo.cp_debug_registers, 0,
+		sizeof (x.cpInfo.cp_debug_registers));
+
+	io.io_seek = 0;
+	io.io_seg = IOSYS;
+	io.io.vbase = (caddr_t) & x;
+	io.io_ioc = sizeof (x);
+	io.io_flag = 0;
+
+	iwrite (ip, & io);
+
+	/*
+	 * Added to aid in kernel debugging - if DUMP_TEXT is nonzero,
+	 * dump the text segment (to see if it was corrupted) and set
+	 * the dump flag so that postmortem utilities will know that
+	 * text is present in the core file.
+	 */
+
+	if (DUMP_TEXT)
+		SELF->p_segl [SISTEXT].sr_flag |= SRFDUMP;
+
+	for (srp = SELF->p_segl + 1 ;
+	     get_user_error () == 0 && srp < SELF->p_segl + NUSEG ;
+	     srp ++) {
+	     	struct core_seg	csInfo;
+
+	     	/*
+	     	 * Segments that are not actually there are not written, since
+	     	 * we cannot truly describe them.
+	     	 */
+
+	     	if ((sp = srp->sr_segp) == NULL)
+	     		continue;
+
+		/*
+		 * Since writing out the whole U area is insane, we dump a
+		 * segment header before each segment. Since Coherent 4.2
+		 * has no support for mmap (), we gimmick up a name to include
+		 * with the segment from the accounting info.
+		 */
+
+		memset (& csInfo, 0, sizeof (csInfo));
+
+		if ((ssize = sp->s_size) > DUMP_LIM)
+			ssize = DUMP_LIM;
+		if ((srp->sr_flag & SRFDUMP) == 0)
+			ssize = 0;
+
+		csInfo.cs_pathlen = sizeof (SELF->p_comm);
+		csInfo.cs_dumped = ssize;
+
+		csInfo.cs_base = srp->sr_base;
+		csInfo.cs_size = sp->s_size;
+
+		io.io_seg = IOSYS;
+		io.io.vbase = (caddr_t) & csInfo;
+		io.io_ioc = sizeof (csInfo);
+		io.io_flag = 0;
+
+		iwrite (ip, & io);
+
+		io.io_seg = IOSYS;
+		io.io.vbase = SELF->p_comm;
+		io.io_ioc = sizeof (SELF->p_comm);
+		io.io_flag = 0;
+
+		iwrite (ip, & io);
+
+		io.io_seg = IOPHY;
+		io.io.pbase = MAPIO (sp->s_vmem, 0);
+		io.io_flag = 0;
+		sp->s_lrefc ++;
+
+		while (get_user_error () == 0 && ssize != 0) {
+			n = ssize > SCHUNK ? SCHUNK : ssize;
+
+			io.io_ioc = n;
+			iwrite (ip, & io);
+
+			/*
+			 * This is already done by ioread (), so don't do it
+			 * again.
+			 * io.io.pbase += n;
+			 */
+
+			ssize -= n;
+		}
+		sp->s_lrefc --;
+	}
+
+	idetach (ip);
+
+	return get_user_error () == 0;
+}
+
+
+/*
  * If we have a signal that isn't ignored, activate it. The register set is
  * not "const" because the low-level trap code that uses it wants to modify
  * it.
  */
 
 #if	__USE_PROTO__
-void curr_check_signals (gregset_t * regsetp)
+void curr_check_signals (gregset_t * regsetp, __sigset_t * oldmask)
 #else
 void
-curr_check_signals (regsetp)
+curr_check_signals (regsetp, oldmask)
 gregset_t     *	regsetp;
+__sigset_t    *	oldmask;
 #endif
 {
 	register int signum;
 	int ptval;
+
+	ASSERT (regsetp != NULL);
 
 	/*
 	 * Fetch an unprocessed signal.
 	 * Return if there are none.
 	 * The while() structure is only for traced processes.
 	 */
+
 	while ((signum = curr_signal_pending ()) != 0) {
 		__sigaction_t	signal_action;
 
@@ -349,12 +656,6 @@ got_signal:
 		curr_signal_action (signum, NULL, & signal_action);
 
 		/*
-		 * Store the signal number in the u area.
-		 * This is how a core dump records the death signal.
-		 */
-		u.u_signo = signum;
-
-		/*
 		 * If the signal is not defaulted, go run the requested
 		 * function.
 		 */
@@ -365,7 +666,7 @@ got_signal:
 					     regsetp);
 			else
 				msigstart (signum, signal_action.sa_handler,
-					   regsetp);
+					   regsetp, oldmask);
 
 	/*
 	 * If the signal needs to be reset after delivery, do so. Note that
@@ -385,22 +686,22 @@ got_signal:
 		}
 
 		/*
-		 * msysgen() is a nop for COHERENT 4.0.  The comment in the
-		 * assembly code is "Nothing useful to save".
-		 */
-
-		msysgen (u.u_sysgen);
-
-		/*
 		 * When a traced process is signaled, it may need to exchange
 		 * data with its parent (via ptret).
 		 */
 
 		if ((SELF->p_flags & PFTRAC) != 0) {
-			SELF->p_flags |= PFWAIT;
-			ptval = ptret (regsetp);
+			/*
+			 * Enter a special state, and write into out exit-
+			 * status area a code for wait () or waitpid () to
+			 * dig out.
+			 */
 
-			T_HAL(0x10000, printf("ptret()=%x ", ptval));
+			SELF->p_flags |= PFWAIT;
+			SELF->p_exit = (signum << 8) | __WSTOPFLG;
+			ptval = ptret (regsetp, signum);
+
+			T_HAL(0x10000, cmn_err (CE_CONT, "ptret()=%x ", ptval));
 
 			SELF->p_flags &= ~ (PFWAIT | PFSTOP);
 
@@ -426,7 +727,7 @@ got_signal:
 		case SIGFPE:
 		case SIGSEGV:
 		case SIGSYS:
-			if (sigdump ())
+			if (sigdump (regsetp, signum))
 				signum |= __WCOREFLG;
 			break;
 		}
@@ -434,122 +735,6 @@ got_signal:
 	}
 }
 
-/*
- * Create a dump of ourselves onto the file `core'.
- */
-
-int
-sigdump ()
-{
-	register INODE *ip;
-	register SR *srp;
-	register SEG * sp;
-	register int n;
-	register paddr_t ssize;
-	extern	int	DUMP_LIM;
-	struct ch_info chInfo;
-	IO		io;
-	struct direct	dir;
-
-	if (SELF->p_flags & PFNDMP)
-		return 0;
-
-	/* Make the core with the real owners */
-	schizo ();
-
-	io.io_seg = IOSYS;
-	io.io_flag = 0;
-	if (ftoi ("core", 'c', & io, & dir)) {
-		schizo ();
-		return 0;
-	}
-
-	if ((ip = u.u_cdiri) == NULL) {
-		if ((ip = imake (IFREG | 0644, 0, & io, & dir)) == NULL) {
-			schizo ();
-			return 0;
-		}
-	} else {
-		if ((ip->i_mode & IFMT) != IFREG || iaccess (ip, IPW) == 0 ||
-		    getment (ip->i_dev, 1) == NULL) {
-			idetach (ip);
-			schizo ();
-			return 0;
-		}
-		iclear (ip);
-	}
-	schizo ();
-	u.u_error = 0;
-
-	/* Write core file header */
-	chInfo.ch_magic = CORE_MAGIC;
-	chInfo.ch_info_len = sizeof (chInfo);
-	chInfo.ch_uproc_offset = U_OFFSET;
-
-	io.io_seek = 0;
-	io.io_seg = IOSYS;
-	io.io.vbase = & chInfo;
-	io.io_ioc = sizeof (chInfo);
-	io.io_flag = 0;
-
-	iwrite (ip, & io);
-
-	/*
-	 * Added to aid in kernel debugging - if DUMP_TEXT is nonzero,
-	 * dump the text segment (to see if it was corrupted) and set
-	 * the dump flag so that postmortem utilities will know that
-	 * text is present in the core file.
-	 */
-
-	if (DUMP_TEXT)
-		u.u_segl [SISTEXT].sr_flag |= SRFDUMP;
-
-	for (srp = u.u_segl + 1 ; u.u_error == 0 && srp < u.u_segl + NUSEG ;
-	     srp ++) {
-
-		if ((srp->sr_flag & SRFDUMP) == 0)
-			continue;
-
-		/* Don't try to dump empty segments. */
-		if ((sp = srp->sr_segp) == NULL) {
-			srp->sr_flag &= ~SRFDUMP;
-			continue;
-		}
-
-		/* Don't dump segments too big to dump. */
-		if (sp->s_size > DUMP_LIM)
-			srp->sr_flag &= ~SRFDUMP;
-	}
-
-	/* Always dump the U segment. */
-	u.u_segl [SIUSERP].sr_flag |= SRFDUMP;
-
-	for (srp = u.u_segl ; u.u_error == 0 && srp < u.u_segl + NUSEG ;
-	     srp ++) {
-
-		/* Only dump segments flagged for dumping. */
-		if ((srp->sr_flag & SRFDUMP) == 0)
-			continue;
-
-		sp = srp->sr_segp;
-
-		ssize = sp->s_size;
-		io.io_seg = IOPHY;
-		io.io.pbase = MAPIO (sp->s_vmem, 0);
-		io.io_flag = 0;
-		sp->s_lrefc ++;
-		while (u.u_error == 0 && ssize != 0) {
-			n = ssize > SCHUNK ? SCHUNK : ssize;
-			io.io_ioc = n;
-			iwrite (ip, & io);
-			io.io.pbase += n;
-			ssize -= (paddr_t) n;
-		}
-		sp->s_lrefc --;
-	}
-	idetach (ip);
-	return u.u_error == 0;
-}
 
 /*
  * Send a ptrace command to the child.
@@ -558,24 +743,29 @@ sigdump ()
  */
 
 int
-ptset(req, pid, addr, data)
-unsigned req;
-int *addr;
+ptset (req, pid, addr, data)
+unsigned	req;
+pid_t		pid;
+char	      *	addr;
+int		data;
 {
-	register PROC *pp;
+	PROC *pp;
 
-	lock (pnxgate);
+	__GLOBAL_LOCK_PROCESS_TABLE ("ptset ()");
+
 	for (pp = procq.p_nforw ; pp != & procq ; pp = pp->p_nforw)
 		if (pp->p_pid == pid)
 			break;
-	unlock (pnxgate);
+
+	__GLOBAL_UNLOCK_PROCESS_TABLE ();
+
 	if (pp == & procq || (pp->p_flags & PFSTOP) == 0 ||
 	    pp->p_ppid != SELF->p_pid) {
-		u.u_error = ESRCH;
-		return;
+		set_user_error (ESRCH);
+		return -1;
 	}
 
-	lock (pts.pt_gate);
+	__GLOBAL_LOCK_PTRACE (& pts, "ptset ()");
 	pts.pt_req = req;
 	pts.pt_pid = pid;
 	pts.pt_addr = addr;
@@ -592,10 +782,12 @@ int *addr;
 		/* Send a ptrace command to the child.  */
 	}
 
-	u.u_error = pts.pt_errs;
-	unlock (pts.pt_gate);
+	set_user_error (pts.pt_errs);
+
+	__GLOBAL_UNLOCK_PTRACE (& pts);
 	return pts.pt_rval;
 }
+
 
 /*
  * This routine is called when a child that is being traced receives a signal
@@ -608,26 +800,29 @@ int *addr;
  */
 
 static int
-ptret (regsetp)
+ptret (regsetp, signo)
 gregset_t     *	regsetp;
+int		signo;
 {
 	extern void (*ndpKfrstor)();
-	register PROC *pp;
-	register PROC *pp1;
-	register int sign;
+	PROC *pp;
+	PROC *pp1;
+	int sign;
 	unsigned off;
 	int doEmUnpack = 0;
 	struct _fpstate * fstp = empack ();
 
 	pp = SELF;
 next:
-	u.u_error = 0;
+	set_user_error (0);
 	if (pp->p_ppid == 1)
 		return SIGKILL;
 	sign = -1;
 
 	/* wake up parent if it is sleeping */
-	lock (pnxgate);
+
+	__GLOBAL_LOCK_PROCESS_TABLE ("ptret ()");
+
 	pp1 = & procq;
 	for (;;) {
 		if ((pp1 = pp1->p_nforw) == & procq) {
@@ -640,7 +835,8 @@ next:
 			wakeup ((char *) pp1);
 		break;
 	}
-	unlock (pnxgate);
+
+	__GLOBAL_UNLOCK_PROCESS_TABLE ();
 
 	while (sign < 0) {
 		/* If no pending ptrace transaction for this process, sleep. */
@@ -674,11 +870,11 @@ next:
 			/* See ptrace.h for valid offsets. */
 			off = (unsigned) pts.pt_addr;
 			if (off & 3)
-				u.u_error = EINVAL;
+				set_user_error (EINVAL);
 			else if (off < PTRACE_FP_CW) {
 				/* Reading CPU general register state */
 				if (off == PTRACE_SIG)
-					pts.pt_rval = u.u_signo;
+					pts.pt_rval = signo;
 				else
 					pts.pt_rval =
 						((int *) regsetp) [off >> 2];
@@ -703,10 +899,10 @@ pts.pt_rval = getuwd(((int *) fstp) + ((off - PTRACE_FP_CW) >> 2));
 					/* if emulating */
 				} else { /* no ndp state to display */
 					pts.pt_rval = 0;
-					u.u_error = EFAULT;
+					set_user_error (EFAULT);
 				}
 			} else /* Bad pseudo offset. */
-				u.u_error = EINVAL;
+				set_user_error (EINVAL);
 			break;
 
 		case PTRACE_WR_TXT:
@@ -725,11 +921,11 @@ pts.pt_rval = getuwd(((int *) fstp) + ((off - PTRACE_FP_CW) >> 2));
 			off = (unsigned) pts.pt_addr;
 
 			if (off & 3)
-				u.u_error = EINVAL;
+				set_user_error (EINVAL);
 			else if (off < PTRACE_FP_CW) {
 				/* Writing CPU general register state */
 				if (off == PTRACE_SIG)
-					u.u_error = EINVAL;
+					set_user_error (EINVAL);
 				else
 					((int *) regsetp) [off >> 2] =
 						pts.pt_data;
@@ -752,14 +948,16 @@ pts.pt_rval = getuwd(((int *) fstp) + ((off - PTRACE_FP_CW) >> 2));
 putuwd(((int *)fstp) + ((off - PTRACE_FP_CW)>>2), pts.pt_data);
 					doEmUnpack = 1;
 				} else { /* No NDP state to modify. */
-					u.u_error = EFAULT;
+					set_user_error (EFAULT);
 				}
 			} else /* Bad pseudo offset. */
-				u.u_error = EINVAL;
+				set_user_error (EINVAL);
 			break;
 
 		case PTRACE_RESUME:
-			regsetp->_i386._eflags &= ~ MFTTB;
+			__FLAG_REG (regsetp) =
+				__FLAG_CLEAR_FLAG (__FLAG_REG (regsetp),
+						   __TRAP);
 			goto sig;
 
 		case PTRACE_TERM:
@@ -767,29 +965,33 @@ putuwd(((int *)fstp) + ((off - PTRACE_FP_CW)>>2), pts.pt_data);
 			break;
 
 		case PTRACE_SSTEP:
-			regsetp->_i386._eflags |= MFTTB;
+			__FLAG_REG (regsetp) =
+				__FLAG_SET_FLAG (__FLAG_REG (regsetp),
+						 __TRAP);
+
 		sig:
-			if (pts.pt_data < 0 || pts.pt_data > NSIG) {
-				u.u_error = EINVAL;
+			if (pts.pt_data < 0 || pts.pt_data > _SIGNAL_MAX) {
+				set_user_error (EINVAL);
 				break;
 			}
 			sign = pts.pt_data;
 			break;
 
 		default:
-			u.u_error = EINVAL;
+			set_user_error (EINVAL);
 		}
 
-		if ((pts.pt_errs = u.u_error) == EFAULT)
+		if ((pts.pt_errs = get_user_error ()) == EFAULT)
 			pts.pt_errs = EINVAL;
 
 		pts.pt_busy = 0;
-		wakeup((char *) & pts.pt_busy);
+		wakeup ((char *) & pts.pt_busy);
 	}
 	if (doEmUnpack)
 		(* ndpKfrstor) (fstp, & u.u_ndpCon);
 	return sign;
 }
+
 
 /*
  * If using floating point emulator, make room on user stack and save
@@ -806,7 +1008,7 @@ gregset_t     *	regsetp;
 {
 	int		sphi;
 	struct _fpstate * ret;
-	SEG	      *	segp = u.u_segl [SISTACK].sr_segp;
+	SEG	      *	segp = SELF->p_segl [SISTACK].sr_segp;
 	extern void (*ndpKfsave)();
 	unsigned long sw_old;
 
@@ -830,18 +1032,19 @@ gregset_t     *	regsetp;
 	if (sphi - segp->s_size > (__ptr_arith_t) ret) {
 		cseg_t	      *	pp;
 
-		pp = c_extend (segp->s_vmem, btoc (segp->s_size));
+		pp = c_extend (segp->s_vmem, btocru (segp->s_size));
 		if (pp == 0) {
-			printf ("Empack failed.  cmd=%s  c_extend(%x,%x)=0 ",
-				u.u_comm, segp->s_vmem, btoc (segp->s_size));
+			cmn_err (CE_CONT, "Empack failed.  cmd=%s  c_extend(%x,%x)=0 ",
+				 SELF->p_comm, (unsigned) segp->s_vmem,
+				 btocru (segp->s_size));
 			return NULL;
 		}
 
 		segp->s_vmem = pp;
 		segp->s_size += NBPC;
 		if (sproto (0) == 0) {
-			printf ("Empack failed.  cmd=%s  sproto(0)=0 ",
-				u.u_comm);
+			cmn_err (CE_CONT, "Empack failed.  cmd=%s  sproto(0)=0 ",
+				 SELF->p_comm);
 			return NULL;
 		}
 
@@ -855,3 +1058,15 @@ gregset_t     *	regsetp;
 
 	return ret;
 }
+
+/*
+ * NIGEL: cleanup for when a traced process exits; now a function to avoid the
+ * export of the ptrace global shit.
+ */
+
+void
+ptrace_cleanup ()
+{
+	wakeup ((char *) & pts.pt_req);
+}
+

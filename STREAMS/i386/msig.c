@@ -1,58 +1,41 @@
+/* $Header: /ker/i386/RCS/msig.c,v 2.5 93/10/29 00:57:19 nigel Exp Locker: nigel $ */
 /*
- * i386/msig.c
- *
  * signal handler start and return
  *
- * Revised: Tue May 11 14:24:00 1993 CDT
- */
-
-/*
- * ----------------------------------------------------------------------
- * Includes.
+ * $Log:	msig.c,v $
+ * Revision 2.5  93/10/29  00:57:19  nigel
+ * R98 (aka 4.2 Beta) prior to removing System Global memory
+ * 
+ * Revision 2.4  93/09/02  18:11:55  nigel
+ * Minor edits to use new flag system
+ * 
+ * Revision 2.3  93/08/19  03:40:10  nigel
+ * Nigel's R83
  */
 
 #include <common/_gregset.h>
-#include <kernel/sigproc.h>
+#include <kernel/sig_lib.h>
+#include <sys/cmn_err.h>
 #include <sys/debug.h>
+#include <stddef.h>
 
-#include <sys/coherent.h>
+#define	_KERNEL		1
 
-/*
- * ----------------------------------------------------------------------
- * Definitions.
- *	Constants.
- *	Macros with argument lists.
- *	Typedefs.
- *	Enums.
- */
+#if	0
+#include <kernel/param.h>
+#endif
+#include <kernel/reg.h>
+#include <sys/uproc.h>
+#include <sys/proc.h>
 
-/*
- * ----------------------------------------------------------------------
- * Functions.
- *	Import Functions.
- *	Export Functions.
- *	Local Functions.
- */
-void	msigend();
-void	msigstart();
+void	msigend ();
+void	msigstart ();
+
+extern void	(* ndpKfsave)();
+extern void	(* ndpKfrstor)();
 
 /*
- * ----------------------------------------------------------------------
- * Global Data.
- *	Import Variables.
- *	Export Variables.
- *	Local Variables.
- */
-extern void	(*ndpKfsave)();
-extern void	(*ndpKfrstor)();
-
-/*
- * ----------------------------------------------------------------------
- * Code.
- */
-
-/*
- * msigstart(signum, func)
+ * msigstart (signum, func)
  *
  * signum is 1-based signal number
  * func points to signal handler in user text, which is the address of a
@@ -61,13 +44,13 @@ extern void	(*ndpKfrstor)();
  * This routine will set up the stack as shown before entering the user
  * signal handler:
  *
- *	ndp/emulator context (struct _fpstate or struct _fpemstate or absent)
- *	ndp/emulator flags
+ *	ndp / emulator context (struct _fpstate or struct _fpemstate or absent)
+ *	ndp / emulator flags
  *	previous signal mask
  *	fpstackframe:
  *		wsp (Weitek context pointer - always null, but part of BCS)
  *		fpsp (floating point context pointer, possibly null)
- *		CPU register set (SS+1 long registers)
+ *		CPU register set (SS + 1 long registers)
  *		1-based signal number (user can overwrite this one)
  *	u.u_sigreturn (in place of user return address)
  */
@@ -81,7 +64,7 @@ extern void	(*ndpKfrstor)();
  */
 
 struct basic_signal_frame {
-	ulong_t		sf_sigreturn;
+	__sighand_t   *	sf_sigreturn;
 	struct _fpstackframe _thank_you_intel;
 
 	/*
@@ -99,14 +82,17 @@ struct basic_signal_frame {
 /*
  * Be careful! sf_regset yields something not quite the right size!
  */
+
 #define	SF_REGSET(rs)	(* (gregset_t *) & (rs).sf_regset)
 
 void
-msigstart(signum, func, regsetp)
-__sigfunc_t	func;
+msigstart (signum, func, regsetp, oldmask)
+int		signum;
+__sighand_t   *	func;
 gregset_t     *	regsetp;
+__sigset_t    *	oldmask;
 {
-	register int uesp;
+	int uesp;
 	int sphi, splo;
 	SEG * segp;
 	cseg_t * pp;
@@ -120,7 +106,6 @@ gregset_t     *	regsetp;
 	 * that our notion of general-register set matches the iBCS2 cookies.
 	 */
 
-	ASSERT (__xmode_286 (regsetp) == 0);
 	ASSERT ((SS + 1) * sizeof (long) == sizeof (gregset_t));
 
 	/*
@@ -142,34 +127,40 @@ gregset_t     *	regsetp;
 	uesp -= sigArea;
 
 	/* Add to user stack if necessary. */
-	segp = u.u_segl[SISTACK].sr_segp;
+	segp = SELF->p_segl [SISTACK].sr_segp;
 	sphi = ISP_386;
 	splo = sphi - segp->s_size;
 
 	if (splo > uesp) {
-		pp = c_extend(segp->s_vmem, btoc(segp->s_size));
-		if (pp==0) {
-			printf("Signal failed.  cmd=%s  c_extend(%x,%x)=0 ",
-			  u.u_comm, segp->s_vmem, btoc(segp->s_size));
+		pp = c_extend (segp->s_vmem, btocru (segp->s_size));
+		if (pp == 0) {
+			cmn_err (CE_WARN,
+				 "Signal failed: cmd=%s c_extend (%x,%x)=0",
+				 SELF->p_comm, (unsigned) segp->s_vmem,
+				 btocru (segp->s_size));
 			return;
 		}
 
 		segp->s_vmem = pp;
 		segp->s_size += NBPC;
-		if (sproto(0)==0) {
-			printf("Signal failed.  cmd=%s  sproto(0)=0 ",
-			  u.u_comm);
+		if (sproto (0) == 0) {
+			cmn_err (CE_WARN,
+				 "Signal failed: cmd=%s  sproto (0)=0",
+				 SELF->p_comm);
 			return;
 		}
 
-		segload();
+		segload ();
 	}
 
 	/*
 	 * Build signal stack frame locally and copy as a group.
 	 */
 
-	curr_signal_mask (NULL, & signal_frame.sf_signal_mask);
+	if (oldmask == NULL)
+		curr_signal_mask (NULL, & signal_frame.sf_signal_mask);
+	else
+		signal_frame.sf_signal_mask = * oldmask;
 
 	signal_frame.sf_weitekp = 0;
 	signal_frame.sf_fpsp = fpsp;
@@ -178,13 +169,16 @@ gregset_t     *	regsetp;
 	signal_frame.sf_signo = signum;
 	signal_frame.sf_sigreturn = u.u_sigreturn;
 
+
 	/*
 	 * Turn off single-stepping, and set up user registers.
 	 */
 
-	regsetp->_i386._eflags &= ~ MFTTB;
-	regsetp->_i386._eip = func;
+	__FLAG_REG (regsetp) =
+		__FLAG_CLEAR_FLAG (__FLAG_REG (regsetp), __TRAP);
+	__PC_REG (regsetp) = (ulong_t) func;
 	regsetp->_i386._uesp = uesp;
+
 
 	/*
 	 * We are about to enter a signal handling function for the process.
@@ -196,7 +190,7 @@ gregset_t     *	regsetp;
 	 *   copy emulator state and flags into signal handler stack
 	 *   mark the process as not using emulator
 	 * Else
-	 *   put ndp/emulator flags on stack
+	 *   put ndp / emulator flags on stack
 	 */
 
 	if (rdNdpUser ()) {
@@ -217,7 +211,7 @@ gregset_t     *	regsetp;
 	} else {
 		signal_frame.sf_ndpflags = u.u_ndpFlags;
 
-		if (rdEmTrapped()) {
+		if (rdEmTrapped ()) {
 			if (ndpKfsave) {
 				unsigned long sw_old;
 
@@ -226,13 +220,13 @@ gregset_t     *	regsetp;
 				putuwd (& fpsp->status, sw_old);
 				putuwd (& fpsp->sw, sw_old & 0x7f00);
 			}
-			wrEmTrapped(0);
+			wrEmTrapped (0);
 		}
 	}
 
 	if (kucopy (& signal_frame, uesp, sizeof (signal_frame)) !=
-			sizeof (signal_frame)) {
-		printf ("Could not build signal frame!\n");
+		    sizeof (signal_frame)) {
+		cmn_err (CE_WARN, "Could not build signal frame");
 		return;
 	}
 }
@@ -271,30 +265,32 @@ gregset_t	regset;
 	/*
 	 * We are about to leave a signal handling function for this process.
 	 * If signal function for this process was using ndp
-	 * And main process was *not* using ndp
+	 * And main process was * not * using ndp
 	 *   Detach signal function from ndp
 	 *   Restore current EM to its pre-signal value.
-	 * If main process *was* using ndp
+	 * If main process * was * using ndp
 	 *   restore its ndp state and make it ndp owner again.
 	 * If main process was using emulator
 	 *   restore emulator state.
 	 */
-	if (sigNdpUser && !rdNdpUser()) {
-		ndpDetach();
-		ndpEmTraps(1);
+
+	if (sigNdpUser && ! rdNdpUser ()) {
+		ndpDetach ();
+		ndpEmTraps (1);
 	}
 
-	if (rdNdpUser()) {
-		ndpEmTraps(0);
+	if (rdNdpUser ()) {
+		ndpEmTraps (0);
 
-		ASSERT (signal_framep + 1 == getuwd (& signal_framep->sf_fpsp));
+		ASSERT ((ulong_t) (signal_framep + 1) ==
+			getuwd (& signal_framep->sf_fpsp));
 		temp = ukcopy (signal_framep + 1, & u.u_ndpCon,
 			       sizeof (struct _fpstate));
 		ASSERT (temp == sizeof (struct _fpstate));
 
 		ndpRestore (& u.u_ndpCon);
 		wrNdpSaved (0);
-		ndpMine();
+		ndpMine ();
 	} else if (rdEmTrapped () && ndpKfrstor)
 		(* ndpKfrstor) (signal_framep + 1, & u.u_ndpCon);
 

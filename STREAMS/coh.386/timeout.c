@@ -1,4 +1,4 @@
-/* $Header: /ker/coh.386/RCS/timeout.c,v 2.2 93/07/26 14:29:27 nigel Exp $ */
+/* $Header: /ker/coh.386/RCS/timeout.c,v 2.4 93/10/29 00:56:00 nigel Exp Locker: nigel $ */
 /* (lgl-
  *	The information contained herein is a trade secret of Mark Williams
  *	Company, and  is confidential information.  It is provided  under a
@@ -13,10 +13,15 @@
  *	All rights reserved.
  -lgl) */
 /*
- * Coherent.
  * Timeout management.
  *
  * $Log:	timeout.c,v $
+ * Revision 2.4  93/10/29  00:56:00  nigel
+ * R98 (aka 4.2 Beta) prior to removing System Global memory
+ * 
+ * Revision 2.3  93/08/19  03:27:01  nigel
+ * Nigel's r83 (Stylistic cleanup)
+ * 
  * Revision 2.2  93/07/26  14:29:27  nigel
  * Nigel's R80
  * 
@@ -49,9 +54,13 @@
  * Added support for new t_last field in tim struct.
  */
 
-#include <common/_tricks.h>
-#include <kernel/timeout.h>
 #include <sys/coherent.h>
+#include <common/_tricks.h>
+#include <kernel/_timers.h>
+#include <stddef.h>
+
+#include <coh/timeout.h>
+
 
 /*
  * Given a pointer to a timeout structure, `tp', call the function `f'
@@ -59,14 +68,19 @@
  * searched to see if the specified timeout structure is already in a
  * list, and it is removed if already there.
  */
+
+#if __USE_PROTO__
+void timeout(TIM * tp, unsigned int n, int (*f)(int a), int a)
+#else
 void
 timeout(tp, n, f, a)
 register TIM *tp;
 unsigned n;
 int (*f)();
-char *a;
+int a;
+#endif
 {
-	register TIM ** qp;
+	TIM ** qp;
 	int s;
 
 	/*
@@ -75,7 +89,7 @@ char *a;
 	s = sphi ();
 	if ((qp = tp->t_last) != NULL) {
 		tp->t_last = NULL;
-		if (* qp = tp->t_next)
+		if ((* qp = tp->t_next))
 			tp->t_next->t_last = qp;
 	}
 	spl (s);
@@ -111,14 +125,18 @@ char *a;
 	spl (s);
 }
 
+#if __USE_PROTO__
+void timeout2(TIM * tp, long n, int (*f)(int a), int a)
+#else
 void
 timeout2(tp, n, f, a)
 register TIM *tp;
 long n;
 int (*f)();
-char *a;
+int a;
+#endif
 {
-	register TIM ** qp;
+	TIM ** qp;
 	int s;
 
 	/*
@@ -128,7 +146,7 @@ char *a;
 	s = sphi ();
 	if ((qp = tp->t_last) != NULL) {
 		tp->t_last = NULL;
-		if (* qp = tp->t_next)
+		if ((* qp = tp->t_next))
 			tp->t_next->t_last = qp;
 	}
 	spl (s);
