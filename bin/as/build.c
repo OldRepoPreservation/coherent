@@ -10,29 +10,28 @@ static symt *st;
 static struct expr *opList[3];
 static int ct;
 
-/* instruction parts */
+/* as checkop runs it sets the following fields */
 static expr *addr, *displ, *immed, *immedx;
 static char mod, rm, reg, scale, index, base, immed8;
 
 static unsigned long uflags;
-#define U_RM	1
-#define U_REG	2
-#define U_IMM8	4
-#define U_IMM16	8
-#define U_IMM16X 0x10
-#define U_IMM32	 0x20
-#define U_IMM32X 0x40
-#define U_REL8	0x80
-#define U_REL16	0x100
-#define U_ADR16 0x200
-#define U_ADR32 0x400
-#define U_DSP8	0x800
-#define U_DSP16 0x1000
-#define U_DSP32 0x2000
-#define U_RELI	0x4000
-#define U_CTL	0x8000L
-#define U_SEG	0x10000L
-#define U_FP	0x20000L
+#define U_REL8	1	/* relative 8  bit operand */
+#define U_REL16	2	/* relative 16 bit operand */
+#define U_RELI	3	/* we get to choose 8 0r 16 bit */
+#define U_REL_MASK 3
+
+#define U_RMS	 0x04	/* mod/rm .16 */
+#define U_RML	 0x08	/* mod/rm .32 */
+#define U_IMM8	 0x10	/* 8  bit immediate field */
+#define U_IMM16	 0x20	/* 16 bit immediate field */
+#define U_IMM16X 0x40	/* 16 bit second immediate field */
+#define U_IMM32	 0x80	/* 32 bit immediate field */
+#define U_IMM32X 0x100	/* 32 bit second immediate field */
+#define U_ADR16  0x200	/* 16 bit direct address */
+#define U_ADR32  0x400	/* 32 bit direct address */
+#define U_DSP8	 0x800  /* 8 bit displacment with mod/rm */
+#define U_DSP    0x1000	/* 16 or 32 bit displacment with mod/rm */
+#define U_CTL	 0x2000 /* control register */
 
 /*
  * Build indefinate opcode. On 80386 thats everything.
@@ -44,14 +43,10 @@ parm *label;
 register opc *op;
 register expr *oper;
 {
-	opc *save;
 	int i;
+	unsigned short wrongMode;
 
 	buildlab(label);
-
-	if (lflags & A_LONG && lflags & A_SHORT)
-		yyerror("Mixed 386/286 addressing modes");
-		/* No opcode allows mixed 286 and 386 addressing modes. */
 
 	ct = countList((parm *)oper);
 
@@ -68,33 +63,18 @@ register expr *oper;
 		for (i = 0; i < ct; i++, oper = oper->next)
 			opList[i] = oper;
 
-	/* try the stuff in the right mode */
-	for (save = op; -1 != op->code; op++) {
-		st = typTab + op->kind;
-		if (longMode) {
-			if (st->bldr & WORD_MODE)
-				continue;
-		}
-		else {
-			if (st->bldr & LONG_MODE)
-				continue;
-		}
-		if(!buildop(op))
+	/* try the stuff not in the wrong mode */
+	wrongMode = longMode ? WORD_MODE : LONG_MODE;
+	for (i = 0; i < choices; i++) {
+		st = typTab + op[i].kind;
+		if (!(st->bldr & wrongMode) && !buildop(op + i))
 			return(0);
 	}
 
-	/* now try the others */
-	for (op = save; -1 != op->code; op++) {
-		st = typTab + op->kind;
-		if (longMode) {
-			if (!(st->bldr & WORD_MODE))
-				continue;
-		}
-		else {
-			if (!(st->bldr & LONG_MODE))
-				continue;
-		}
-		if(!buildop(op))
+	/* now try the wrong mode choices */
+	for (i = 0; i < choices; i++) {
+		st = typTab + op[i].kind;
+		if ((st->bldr & wrongMode) && !buildop(op + i))
 			return(0);
 	}
 
@@ -103,6 +83,28 @@ register expr *oper;
 	 * there is no form of this opcode which takes this combination
 	 * of operands in this order. */
 	return(1);
+}
+
+/*
+ * Convienience function for checkop.
+ * Checks if displacment is byte or longer.
+ */
+static void
+setDisp(this)
+register expr *this;
+{
+	long d;
+
+	if ((NULL != this->ref) ||
+	    (d = this->exp) < -128 || d > 127) {
+		uflags |= U_DSP;
+		mod = 2;
+	}
+	else {
+		uflags |= U_DSP8;
+		mod = 1;
+	}
+	displ = this;
 }
 
 /*
@@ -116,66 +118,45 @@ unsigned short type;
 {
 	register sym *r1;
 	long d;
+	int  regsz;
 
 	r1 = this->r1;
 
-	switch (type) {		/* preprocess rm* types */
+	switch (type) {
+	case m8:
+	case m16:
+	case m32:
+	case m64:
+	case m80:
+		regsz = -1;	/* can't be a register */
+		break;
+
 	case rm8:
-		uflags |= U_RM;
-		if (T_R == this->mode) {
-			if (r1->size != 1)
-				return (1);
-			mod = 3;
-			rm = r1->loc;
-			return (0);
-		}
-		if (lflags & A_SHORT)
-			type = rm16;
-		else
-			type = rm32;
+		regsz = 1;	/* reg must be 1 long */
 		break;
 
 	case rm16:
-	case m16:	/* m16 is like rm16 but can't be reg */
-		uflags |= U_RM;
-		if (T_R == this->mode) {
-			if ((r1->size != 2) || (type == m16))
-				return (1);
-			mod = 3;
-			rm = r1->loc;
-			return (0);
-		}
-		if (lflags & A_SHORT)
-			type = rm16;
-		else
-			type = rm32;
+		regsz = 2;	/* reg must be 2 long */
 		break;
 
 	case rm32:
-	case m32:	/* m32 is like rm32 but can't be reg */
-		uflags |= U_RM;
-		if (T_R == this->mode) {
-			if ((r1->size != 4) ||
-			    (r1->flag != ORD_REG) ||
-			    (type == m32))
-				return (1);
-			mod = 3;
-			rm = r1->loc;
-			return (0);
-		}
-		if (lflags & A_SHORT)
-			type = rm16;
-		else
-			type = rm32;
-	}
+		regsz = 4;	/* reg must be 4 long */
+		break;
 
-	switch(type) {
+	case reli:	/* near branch */
+		if (!(lflags & A_INDIR)) {
+			uflags = U_RELI;
+			return (T_D != this->mode);
+		}
+		regsz = longMode ? 4 : 2;
+		break;
+
 	case rel8:	/* near branch */
-		uflags |= U_REL8;
+		uflags = U_REL8;
 		return (T_D != this->mode);
 		    
 	case rel16:	/* medium or long branch */
-		uflags |= U_REL16;
+		uflags = U_REL16;
 		return (T_D != this->mode);
 		    
 	case mem32:	/* 32 bit simple address */
@@ -183,233 +164,11 @@ unsigned short type;
 		rm = 5;
 		return (T_D != (addr = this)->mode);
 
-	case reli:	/* near branch */
-		if (!(lflags & A_INDIR)) {
-			uflags |= U_RELI;
-			return (T_D != this->mode);
-		}
-		uflags |= U_REG;
-
-	case rm32:	/* r/m 32 See Tables 17-3 and 17-4 */
-		switch (this->mode) {
-
-		case T_D:	/* all 32 bit disp must be good */
-			mod = 0;
-			rm = 5;
-			uflags |= U_DSP32;
-			displ = this;
-			return (0);
-
-		case T_RID:
-			if ((NULL != this->ref) ||
-			    (d = this->exp) < -128 || d > 127) {
-				uflags |= U_DSP32;
-				mod = 2;
-			}
-			else {
-				uflags |= U_DSP8;
-				mod = 1;
-			}
-
-			if (4 == (rm = r1->loc)) { /* disp (%esp) */
-				base = 4;	/* base = %esp */
-				index = 4;	/* no index */
-			}
-			displ = this;
-			return (0);
-
-		case T_R:	/* eax | ecx || edx || ebx || esi || edi */
-			rm  = r1->loc;
-			mod = 3;
-			return(0);
-
-		case T_RI:
-			switch (rm = r1->loc) {
-			case 5: /* ( %ebp ) */
-				mod = 1;	/* 0 ( %ebp ) */
-				uflags |= U_DSP8; /* force displacment 0 */
-				displ = this;
-				break;
-			case 4: /* ( %esp ) */
-				base = 4;	/* %sp */
-				index = 4;	/* no index */
-			default: /* (eax | ecx | edx | ebx | esi | edi) */
-				mod = 0;
-			}
-
-			return (0);
-
-		case T_RIS:
-			if (4 == (index = r1->loc)) /* can't index %esp */
-				return (1);
-
-			rm = 4;		/* use sib */
-			mod = 0;	/* no disp */
-			base = 5;	/* no base */
-			uflags |= U_DSP32;
-			scale = this->scale;
-			index = r1->loc;
-			displ = this;
-			return (0);
-
-		case T_RIX:		
-		case T_RIXS:
-			/* can't index esp */
-			if (4 == (index = this->r2->loc))
-				return(1);
-
-			if (5 != (base = r1->loc)) {
-				mod = 0;
-				rm = 4;
-				scale = this->scale;
-				return (0);
-			} /* if base %ebp use T_RIXDS */
-
-		case T_RIXD:
-		case T_RIXDS:
-			/* can't index esp */
-			if (4 == (index = this->r2->loc))
-				return (1);
-
-			base = r1->loc;
-			if ((NULL != this->ref) ||
-			    (d = this->exp) < -128 || d > 127) {
-				uflags |= U_DSP32;
-				mod = 2;
-			}
-			else {
-				uflags |= U_DSP8;
-				mod = 1;
-			}
-
-			rm = 4;
-			scale = this->scale;
-			displ = this;
-			return (0);
-
-		case T_RIDS:
-			if (4 == (index = r1->loc))	/* can't index sp */
-				return (1);
-
-			mod = 0;
-			uflags |= U_DSP32;
-			scale = this->scale;
-			rm = 4;
-			base = 5;
-			displ = this;
-			return (0);
-		}
-		return (1);
-
 	case mem16:	/* 16 bit simple address */
 		uflags |= U_ADR16;
 		rm = 6;
 		return (T_D != (addr = this)->mode);
 
-	case rm16:	/* r/m 16 */
-		switch (this->mode) {
-		case T_RI:	/* register indirect */
-			switch ((int)r1->loc) {
-			case 6: /* (%si) */
-				rm = 4;	break;
-			case 7:	/* (%di) */
-				rm = 5; break;
-			case 3: /* (%bx) */
-				rm = 7; break;
-			default:
-				return (1);
-			}
-			mod = 0;
-			return (0);
-
-		case T_R:	/* register */
-			rm = r1->loc;
-			mod = 3;
-			return (0);
-			
-		case T_D:	/* displacment */
-			if (this->exp < -32768L || this->exp > 65535L)
-				return(1);
-
-			mod = 0;
-			rm  = 6;
-			uflags |= U_DSP16;
-			displ = this;
-			return (0);
-
-		case T_RID:	/* register indirect displacment */
-			if (this->exp < -32768L || this->exp > 65535L)
-				return(1);
-
-			switch ((int)r1->loc) {
-			case 6: /* (%si) */
-				rm = 4;	break;
-			case 7:	/* (%di) */
-				rm = 5; break;
-			case 5:	/* (%bp) */
-				rm = 6; break;
-			case 3: /* (%bx) */
-				rm = 7; break;
-			default:
-				return (1);
-			}
-
-			if ((NULL != this->ref) ||
-			    (d = this->exp) < -128 || d > 127) {
-				uflags |= U_DSP16;
-				mod = 2;
-			}
-			else {
-				uflags |= U_DSP8;
-				mod = 1;
-			}
-			displ = this;
-			return (0);
-
-		case T_RIXD:	/* register index displacment */
-			if ((NULL != this->ref) ||
-			    (d = this->exp) < -128 || d > 127) {
-				uflags |= U_DSP16;
-				mod = 2;
-			}
-			else {
-				uflags |= U_DSP8;
-				mod = 1;
-			}
-			/* fall through */
-			displ = this;
-
-		case T_RIX:	/* register index */
-			if (T_RIX == this->mode)
-				mod = 0;
-
-			switch ((int)r1->loc) {
-			case 3: /* %bx */
-				switch ((int)this->r2->loc) {
-				case 6: /* %si */
-					rm = 0; break;
-				case 7: /* %di */
-					rm = 1; break;
-				default:
-					return (1);
-				}
-				break;
-			case 5:	/* bp */
-				switch ((int)this->r2->loc) {
-				case 6: /* %si */
-					rm = 2; break;
-				case 7: /* %di */
-					rm = 3; break;
-				default:
-					return (1);
-				}
-				break;
-			default:
-				return (1);
-			}
-			return (0);
-		}
-		return (1);
 
 	case imm8:
 		uflags |= U_IMM8;
@@ -485,7 +244,6 @@ unsigned short type;
 	case r16:
 		if (this->mode != T_R || r1->flag != ORD_REG || r1->size != 2)
 			return (1);
-		uflags |= U_REG;
 		reg = r1->loc;
 		return (0);
 
@@ -535,20 +293,17 @@ unsigned short type;
 	case sreg:
 		if (this->mode != T_R || r1->flag != SEG_REG)
 			return (1);
-		uflags |= (U_REG|U_SEG);
 		reg = r1->loc;
 		return (0);
 
 	case st0:
 		if (this->mode != T_FP || this->exp)
 			return (1);
-		uflags |= U_FP;
 		return (0);
 
 	case fpreg:
 		if (this->mode != T_FP)
 			return (1);
-		uflags |= U_FP;
 		reg = this->exp;
 		return (0);
 
@@ -576,26 +331,232 @@ unsigned short type;
 	case r32:
 		if (this->mode != T_R || r1->flag != ORD_REG || r1->size != 4)
 			return (1);
-		uflags |= U_REG;
 		reg = r1->loc;
 		return (0);
 
 	case r8:
 		if (this->mode != T_R || r1->flag != ORD_REG || r1->size != 1)
 			return (1);
-		uflags |= U_REG;
 		reg = r1->loc;
 		return (0);
+	}
+
+	/*
+	 * If we get to here the mode must be rm16 or rm32.
+	 * The table mode has been used to decide the proper
+	 * size for registers. Decide which is the real mode.
+	 */
+	if (longMode)
+		if (lflags & A_SHORT)
+			type = rm16;
+		else
+			type = rm32;
+	else
+		if (lflags & A_LONG)
+			type = rm32;
+		else
+			type = rm16;
+
+	switch(type) {
+	case rm32:	/* r/m 32 See Tables 17-3 and 17-4 */
+		uflags |= U_RML;
+		switch (this->mode) {
+		case T_D:	/* all 32 bit disp must be good */
+			mod = 0;
+			rm = 5;
+			uflags |= U_DSP;
+			displ = this;
+			return (0);
+
+		case T_RID:
+			setDisp(this);
+			if (4 == (rm = r1->loc)) { /* disp (%esp) */
+				base = 4;	/* base = %esp */
+				index = 4;	/* no index */
+			}
+			return (0);
+
+		case T_R:	/* eax | ecx || edx || ebx || esi || edi */
+			if ((r1->size != regsz) || (r1->flag != ORD_REG))
+				return (1);
+			rm  = r1->loc;
+			mod = 3;
+			return(0);
+
+		case T_RI:
+			switch (rm = r1->loc) {
+			case 5: /* ( %ebp ) */
+				mod = 1;	/* 0 ( %ebp ) */
+				uflags |= U_DSP8; /* force displacment 0 */
+				displ = this;
+				break;
+			case 4: /* ( %esp ) */
+				base = 4;	/* %sp */
+				index = 4;	/* no index */
+			default: /* (eax | ecx | edx | ebx | esi | edi) */
+				mod = 0;
+			}
+
+			return (0);
+
+		case T_RIS:
+			if (4 == (index = r1->loc)) /* can't index %esp */
+				return (1);
+
+			rm = 4;		/* use sib */
+			mod = 0;	/* no disp */
+			base = 5;	/* no base */
+			uflags |= U_DSP;
+			scale = this->scale;
+			index = r1->loc;
+			displ = this;
+			return (0);
+
+		case T_RIX:		
+		case T_RIXS:
+			/* can't index esp */
+			if (4 == (index = this->r2->loc))
+				return(1);
+
+			if (5 != (base = r1->loc)) {
+				mod = 0;
+				rm = 4;
+				scale = this->scale;
+				return (0);
+			} /* if base %ebp use T_RIXDS */
+
+		case T_RIXD:
+		case T_RIXDS:
+			/* can't index esp */
+			if (4 == (index = this->r2->loc))
+				return (1);
+
+			base = r1->loc;
+			setDisp(this);
+
+			rm = 4;
+			scale = this->scale;
+			return (0);
+
+		case T_RIDS:
+			if (4 == (index = r1->loc))	/* can't index sp */
+				return (1);
+
+			mod = 0;
+			uflags |= U_DSP;
+			scale = this->scale;
+			rm = 4;
+			base = 5;
+			displ = this;
+			return (0);
+		}
+		return (1);
+
+	case rm16:	/* r/m 16 */
+		uflags |= U_RMS;
+		switch (this->mode) {
+		case T_RI:	/* register indirect */
+			switch ((int)r1->loc) {
+			case 6: /* (%si) */
+				rm = 4;	break;
+			case 7:	/* (%di) */
+				rm = 5; break;
+			case 3: /* (%bx) */
+				rm = 7; break;
+			default:
+				return (1);
+			}
+			mod = 0;
+			return (0);
+
+		case T_R:	/* register */
+			if ((r1->size != regsz) || (r1->flag != ORD_REG))
+				return (1);
+			rm = r1->loc;
+			mod = 3;
+			return (0);
+			
+		case T_D:	/* displacment */
+			if (this->exp < -32768L || this->exp > 65535L)
+				return(1);
+
+			mod = 0;
+			rm  = 6;
+			uflags |= U_DSP;
+			displ = this;
+			return (0);
+
+		case T_RID:	/* register indirect displacment */
+			if (this->exp < -32768L || this->exp > 65535L)
+				return(1);
+
+			switch ((int)r1->loc) {
+			case 6: /* (%si) */
+				rm = 4;	break;
+			case 7:	/* (%di) */
+				rm = 5; break;
+			case 5:	/* (%bp) */
+				rm = 6; break;
+			case 3: /* (%bx) */
+				rm = 7; break;
+			default:
+				return (1);
+			}
+
+			setDisp(this);
+			return (0);
+
+		case T_RIXD:	/* register index displacment */
+			if (this->exp < -32768L || this->exp > 65535L)
+				return(1);
+
+			setDisp(this);
+			/* fall through */
+
+		case T_RIX:	/* register index */
+			if (T_RIX == this->mode)
+				mod = 0;
+
+			switch ((int)r1->loc) {
+			case 3: /* %bx */
+				switch ((int)this->r2->loc) {
+				case 6: /* %si */
+					rm = 0; break;
+				case 7: /* %di */
+					rm = 1; break;
+				default:
+					return (1);
+				}
+				break;
+			case 5:	/* bp */
+				switch ((int)this->r2->loc) {
+				case 6: /* %si */
+					rm = 2; break;
+				case 7: /* %di */
+					rm = 3; break;
+				default:
+					return (1);
+				}
+				break;
+			default:
+				return (1);
+			}
+			return (0);
+		}
+		return (1);
 	}
 }
 
 /*
  * Chip errata message.
  */
-errata()
+errata(opcode)
 {
-	yywarn("This code may not work the same way on all chips");
-	/* Some chips may not execute this code as expected. */
+	if (opcode && !nswitch)
+		outab(opcode);
+	else
+		yywarn("This code may not work the same way on all chips");
+		/* Some chips may not execute this code as expected. */
 }
 
 /*
@@ -640,10 +601,6 @@ opc *op;
 			lflags &= ~(O_LONG|O_SHORT);
 	}
 
-	if (lflags & O_LONG && lflags & O_SHORT)
-		yyerror("Mixed 386/286 data modes");
-		/* No 386 opcode allows mixed 286 and 386 data modes. */
-
 	/*
 	 * Only a few instructions are defined after a rep  or lock
 	 * Instructions valid after lock are marked but are
@@ -658,7 +615,7 @@ opc *op;
 				 * are valid after a rep instruction.
 				 * See your machine documentation for details.*/
 			else if (op->code == INSB || op->code == INSW)
-				errata();
+				errata(0);
 
 		if ((postSw & LOCK_OP) &&
 		    (!(st->bldr & AFTER_LOCK) || (3 == mod)))
@@ -673,41 +630,33 @@ opc *op;
 	 * check for various chip errata
 	 * sometimes wave a dead chicken over your head to make things work
 	 */
-
 #if 0
 	/* See Intel chip errata for 80386-B1 17.
 	 * Coprocessor instruction crossing segment boundaries may hang chip.
 	 * Assume any 4's boundary is a potential boundary. */
 	if ((st->bldr & FLOAT_ESC) &&
 	    (((st->bldr & FLOAT_PFX) ? 2 : 3) == (dot.loc % 4)))
-		if (nswitch)
-			errata();
-		else
-			outab(NOP);
+		errata(NOP);
 #endif
 
 	/* See Intel chip errata for 80386-B1 23. */
-	if (((lastOp == POPA) && (uflags & U_RM) && (mod != 3)) &&
+	if (((lastOp == POPA) && (uflags & U_RML) && (mod != 3)) &&
 		/* determine longmode of popa */
 	    ((longMode ? !(lastFlags & 2) : (lastFlags & 4)) ?
 		/* longmode then if base index and either not %eax */
 	     ((rm == 4) && (index || base)) :
 		/* not longmode any index was %eax */
-	     (!rm || ((rm == 4) && (!index || !base))))) {
-		if (nswitch)
-			errata();
-		else
-			outab(NOP);
-	}
+	     (!rm || ((rm == 4) && (!index || !base)))))
+		errata(NOP);
 
 	if (POP_MEM == op->code) {
 		/* pop	%cs:mem */
 		if (opList[0]->sg == 1)
-			errata();
+			errata(0);
 
 		/* pop 	n(%esp)	 */
-		if ((uflags & U_RM) && base == 4 && rm == 4 && mod)
-			errata();
+		if ((uflags & U_RML) && base == 4 && rm == 4 && mod)
+			errata(0);
 	}
 	
 	/*
@@ -724,7 +673,7 @@ opc *op;
 		};
 
 		if (nswitch)
-			errata();
+			errata(0);
 		else {
 			for (i = 0; i < 8; i++)
 				outab(seq[i]);
@@ -801,21 +750,24 @@ opc *op;
 #undef ck
 
 	/* Then build the op code */
-	if (uflags & U_REL16) {	/* 16 or 32 bit branch */
-		indBra(lastOp, -1, opList[0]);
+
+	/* Test for relative jump first */
+	switch ((int)(uflags & U_REL_MASK)) {
+	case U_REL16:	/* 16 or 32 bit branch */
+		indBra(lastOp, NON_OP, opList[0]);
 		return(0);
-	}
-	if (uflags & U_REL8) {	/* 8 bit branch */
-		indBra(-1, lastOp, opList[0]);
+
+	case U_REL8:	/* 8 bit branch */
+		indBra(NON_OP, lastOp, opList[0]);
 		return(0);
-	}
-	if (uflags & U_RELI) {	/* may become 8, 16 or 32 bit branch */
+
+	case U_RELI:	/* may become 8, 16 or 32 bit branch */
 		switch (lastOp) {
 		case JMP_NEAR:
 			indBra(lastOp, JMP_SHORT, opList[0]);
 			break;
 		case CALL_NEAR:
-			indBra(lastOp, -1, opList[0]);
+			indBra(lastOp, NON_OP, opList[0]);
 			break;
 		default:	/* conditional jump */
 			indBra(lastOp + JCC_NEAR,
@@ -836,22 +788,18 @@ opc *op;
 
 	j = lastOp & 0xFF;
 
-	if (lastFlags & ADD_REG) {
-		uflags &= ~U_REG;
+	if (lastFlags & ADD_REG)
 		j += reg;
-	}
-	if (lastFlags & MODRM_BYTE) {
-		uflags |= U_REG;
+
+	if (lastFlags & MODRM_BYTE)
 		reg = j;
-	}
 	else
 		outab(j);
 
-	if (uflags & (U_RM|U_REG))
-		if (lflags & A_LONG)
-			outrm32();
-		else
-			outrm16();
+	if (uflags & (U_RML|U_CTL))
+		outrm32();
+	else if (uflags & U_RMS)
+		outrm16();
 
 	if (uflags & U_IMM16)
 		outrw(immed, 0);
@@ -899,7 +847,7 @@ outrm32()
 	if (uflags & U_DSP8)
 		outrb(displ, 0);
 
-	else if (uflags & U_DSP32)
+	else if (uflags & U_DSP)
 		outrl(displ, 0);
 }
 
@@ -917,7 +865,7 @@ outrm16()
 	if (uflags & U_DSP8)
 		outrb(displ, 0);
 
-	else if (uflags & U_DSP16)
+	else if (uflags & U_DSP)
 		outrw(displ, 0);
 }
 
@@ -942,7 +890,6 @@ outrm16()
  * we go to longer jump we never go back. This speeds the assembly of GNU
  * output by about 10 times.
  */
-static char xpass;		/* set if a branch changes size */
 static unsigned braCt;		/* count of branches */
 
 #define BYTE_J	0	/* byte jump length */
@@ -999,7 +946,7 @@ register expr *op;
 
 	old = list + (braCt - 1);
 	/* assume size from last pass or shortest size for this jump. */
-	size = pass ? *old : ((byteOp == -1) ? NEAR_J : BYTE_J);
+	size = pass ? *old : ((byteOp == NON_OP) ? NEAR_J : BYTE_J);
 
 	if (NULL == op->ref)
 		fatal("NULL address in relative branch"); /* TECH */
@@ -1011,7 +958,7 @@ register expr *op;
 		if (pass)
 			size = NEAR_J;	/* known near */
 		else if (BYTE_J == size)
-			xpass = 1;	/* we must try again */
+			xpass = 1;
 
 		if (gswitch)	/* -g turns undefined to global */
 			exref = 1;
@@ -1031,7 +978,7 @@ register expr *op;
 	}
 
 	/* near branch and none available build jumpover */
-	if ((NEAR_J == size) && (-1 == nearOp))
+	if ((NEAR_J == size) && (NON_OP == nearOp))
 		size = EXT_J;
 
 	/* How does this compare to the last time? */

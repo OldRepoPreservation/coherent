@@ -37,9 +37,10 @@ struct opts {		/* opcode table */
 	short hash;
 	short gen;		/* index into gentab */
 	short pt;		/* index into alltab */
-	short len;	/* length in alltab */
-	short fun;	/* index into fun */
-	short lineno;
+	short len;		/* length in alltab */
+	short fun;		/* index into fun */
+	short count;		/* count of items with this name */
+	short lineno;		/* line number on source table */
 } *optab;
 short opct, oplen;
 
@@ -83,7 +84,8 @@ static int state;	/* opcodes, registers commands */
 static int curgen;	/* index to current general name */
 static unsigned nameCt;	/* name count */
 static int lastp;	/* last entry on prefTab */
-static int ct, opcode, opt, optDoc;
+static short ct, opcode, opt;
+static unsigned long optDoc;
 static char fname[22], opc[10], op1[10], op2[10], op3[10], cmd[10], yt[10];
 static char thisGen[10];
 static errors;		/* error count */
@@ -280,7 +282,7 @@ buildOp()
 	register opts *this;
 	char optf[8], *p;
 
-	opt = opc[0] = op1[0] = op2[0] = op3[0] = '\0';
+	optDoc = opc[0] = op1[0] = op2[0] = op3[0] = '\0';
 	sscanf(line, "%s %s", optf, opc);
 
 	if ('G' == optf[0]) {	/* general opcode */
@@ -318,37 +320,40 @@ buildOp()
 		switch(*p) {
 		case 0:
 		case '-':
+			opt = optDoc;
 			opBld();		return;
+		case 'A':
+			optDoc |= AMBIG_MATCH;	break;
 		case 'i':
-			opt |= INDEF_JMP;	break;
+			optDoc |= INDEF_JMP;	break;
 		case 'w':
-			opt |= WORD_MODE;	break;
+			optDoc |= WORD_MODE;	break;
 		case 'd':
-			opt |= LONG_MODE;	break;
+			optDoc |= LONG_MODE;	break;
 		case 'F':
-			opt |= FLOAT_ESC;	break;
+			optDoc |= FLOAT_ESC;	break;
 		case 'f':
-			opt |= FLOAT_PFX;	break;
+			optDoc |= FLOAT_PFX;	break;
 		case 'p':
-			opt |= PFX_0F;		break;
+			optDoc |= PFX_0F;	break;
 		case 'm':
-			opt |= MODRM_BYTE;	break;
+			optDoc |= MODRM_BYTE;	break;
 		case 'a':
-			opt |= ADD_REG;		break;
+			optDoc |= ADD_REG;	break;
 		case 'L':
-			opt |= LOCK_OP;		break;
+			optDoc |= LOCK_OP;	break;
 		case 'l':
-			opt |= AFTER_LOCK;	break;
+			optDoc |= AFTER_LOCK;	break;
 		case 'R':
-			opt |= REP_INSTR;	break;
+			optDoc |= REP_INSTR;	break;
 		case 'r':
-			opt |= AFTER_REP;	break;
+			optDoc |= AFTER_REP;	break;
 		case 'X':
-			opt |= XTENDS;		break;
+			optDoc |= XTENDS;	break;
 		case 't':
-			opt |= TWO_OP_MULT;	break;
+			optDoc |= TWO_OP_MULT;	break;
 		case 'P':
-			opt |= USE_REG;		break;
+			optDoc |= USE_REG;	break;
 		default:
 			error("Illegal flag %x in '%s'", *p, optf);
 			return;
@@ -508,7 +513,6 @@ register funs *f;
 
 	if (-1 == curgen)
 		fprintf(odp, "%s %d 2!", opc, lineno);
-/*			((optDoc & INDEF_JMP) ? "ja" : opc), lineno); */
 	else
 		fprintf(odp, "%s %d 1!", thisGen, lineno);
 
@@ -537,9 +541,12 @@ register funs *f;
 	if (f->operands) {
 		fprintf(odp, "\t\\fI");
 		for (i = 0; i < f->operands; i++) {
+			char *n = opertab[f->ap[i]].name;
+
 			if (i)
 				fprintf(odp, ",");
-			fprintf(odp, "%s", opertab[f->ap[i]].name);
+
+			fprintf(odp, "%s", strcmp(n, "atdx") ? n : "(dx)");
 		}
 		fprintf(odp, "\\fR");
 	}
@@ -560,27 +567,21 @@ opBld()
 	register funs *f;
 	int i, j, k;
 
-	optDoc = opt;
-	opt &= ~(INDEF_JMP | USE_REG);
-
-	if (opc[0] == '0')	/* Ambigous match */
-		opt |= AMBIG_MATCH;
-
 	if (op3[0]) {
 		ct = 3;
-		sprintf(fname, "S_%x_%s_%s_%s", opt, op1, op2, op3);
+		sprintf(fname, "S_%04x_%s_%s_%s", opt, op1, op2, op3);
 	}
 	else if (op2[0]) {
 		ct = 2;
-		sprintf(fname, "S_%x_%s_%s", opt, op1, op2);
+		sprintf(fname, "S_%04x_%s_%s", opt, op1, op2);
 	}
 	else if (op1[0]) {
 		ct = 1;
-		sprintf(fname, "S_%x_%s", opt, op1);
+		sprintf(fname, "S_%04x_%s", opt, op1);
 	}
 	else {
 		ct = 0;
-		sprintf(fname, "S_%x", opt);
+		sprintf(fname, "S_%04x", opt);
 	}
 
 	for (j = 0; j < funct; j++)
@@ -621,7 +622,7 @@ opBld()
 	this->hash = -2;
 	this->lineno = lineno;
 
-	if (opc[0] != '0') {
+	if (!(opt & AMBIG_MATCH)) {
 		makeTst(opc, i);
 		makeDoc(f);
 	}
@@ -646,15 +647,34 @@ char *name;
 }
 
 /*
- * Comparison routine by name length, then name then, input position.
+ * Comparison routine by inverse name length, then name, then order given.
  */
-compr(p1, p2)
+compr1(p1, p2)
 register opts *p1, *p2;
 {
 	register i;
 
 	/* long names then short */
 	if (i = strlen(p2->name) - strlen(p1->name))
+		return (i);
+
+	/* alpha order */
+	if (i = strcmp(p1->name, p2->name))
+		return(i);
+
+	return (p1->lineno - p2->lineno); /* in order given */
+}
+
+/*
+ * Comparison routine by name length, then name, then input position.
+ */
+compr2(p1, p2)
+register opts *p1, *p2;
+{
+	register i;
+
+	/* short names then long */
+	if (i = strlen(p1->name) - strlen(p2->name))
 		return (i);
 
 	/* alpha order */
@@ -669,28 +689,17 @@ register opts *p1, *p2;
  */
 reorgData()
 {
-	register opts *this, *that;
-	char *p, last[20];
+	register opts *this, *that, *last;
+	char *p;
 	int i, j, k;
 
-	qsort(optab, opct, sizeof(*optab), compr);
+	/* sort for creating allntab */
+	qsort(optab, opct, sizeof(*optab), compr1);
 
-	for (last[0] = nameCt = i = 0; i < opct; i++) { /* scan opcodes */
+	for (i = 0; i < opct; i++) { /* scan opcodes */
 		this = optab + i;
-		this->lineno = -1;
-		if (-1 == this->fun) { /* general name */
-			for (j = 0; j < opct; j++) { /* scan for reference */
-				that = optab + j;
-				if (-2 != that->hash ||
-				    this->gen != that->gen)
-					continue;
-				that->gen = i;	/* general ref marked */
-				that->hash = -1;
-				if (!strcmp(this->name, that->name))
-					that->hash = -3; /* no unique name */
-			}
-		}
-		k = strlen(this->name);
+
+		this->len = k = strlen(this->name);
 		if (NULL == (p = strstr(allntab, this->name))) {
 			/* if name not on list build */
 			j = allnct;
@@ -700,16 +709,45 @@ reorgData()
 		else
 			j = p - allntab;
 
-		/* count names and mark first name in seq */
-		if (strcmp(last, this->name)) {
-			strcpy(last, this->name);
-			this->len = k;
-			this->pt = j;
+		this->pt = j;
+	}
+
+	/* sort for creating prefTab */
+	qsort(optab, opct, sizeof(*optab), compr2);
+
+	for (last = optab, nameCt = i = 0; i < opct; i++) { /* scan opcodes */
+		this = optab + i;
+		this->lineno = -1;
+		this->count  = 0;
+		if (-1 == this->fun) { /* general name */
+			/* scan for reference */
+			for (j = 0; j < opct; j++) {
+				that = optab + j;
+				if (-2 != that->hash ||
+				    this->gen != that->gen)
+					continue;
+				that->gen = i;	/* general ref marked */
+				that->hash = -1;
+				this->count++;
+				if (!strcmp(this->name, that->name))
+					that->hash = -3; /* no unique name */
+			}
+		}
+
+		/* 
+		 * count names and mark first name in seq
+		 * by leaving its pointer and count intact.
+		 */
+		if (strcmp(last->name, this->name)) {
+			if (!last->count)
+				last->count = this - last;
+			last = this;
 			nameCt++;
 		}
 		else
 			this->pt = this->len = 0;
 	}
+	last->count = (this - last) + 1;
 }
 
 /*
@@ -741,23 +779,22 @@ outData()
 	/* dump base operand types */
 	for (i = 0; i < operct; i++)
 		if (j = opertab[i].base)
-			fprintf(ohp, "#define %-10s %d\n", opertab[i].name, j);
+			fprintf(ohp, "#define %-9s %2d\n", opertab[i].name, j);
 
 	/* dump function table */
 	fprintf(ohp, "\n/* instruction types */\n");
 	fprintf(ofp, "readonly symt typTab[] = {\n");
 	for (i = 0; i < funct;) {
-		f = funtab + i++;
-		fprintf(ohp, "#define %-20s %d\n", f->name, i - 1);
-		fprintf(ofp, " /* %-20s */ { %10s, 0x%04x, %d",
+		f = funtab + i;
+		fprintf(ohp, "#define %-21s %2d\n", f->name, i);
+		fprintf(ofp, " /* %-21s */ { %10s, 0x%04x, %d",
 			f->name,
 			f->type,
 			f->opt & 0xffff,
 			f->operands);
 		for (j = 0; j < f->operands; j++)
 			fprintf(ofp, ", %s", opertab[f->ap[j]].name);
-		fprintf(ofp, " }%c\n",
-			((i < funct) ? ',' : ' '));
+		fprintf(ofp, " }%s\n", ((++i < funct) ? "," : ""));
 	}
 	fprintf(ofp, "};\n\n");
 
@@ -783,41 +820,42 @@ outData()
 	/*
 	 * dump preftab first generic opcodes then regular.
 	 * opcode is now used to point to the preftab address.
-	 * lineno is now used to point to the last name group
-	 * in a generic opcode.
+	 * for generic opcodes.
+	 * lineno is now used tp point to the preftab address
+	 * for processed opcodes that need hash pointers
+	 * and zero for other processed opcodes.
 	 */
-	fprintf(ofp, "readonly short prefTab[] = {\n");
+	fprintf(ofp, "readonly opc prefTab[] = {\n");
 	for (lastp = i = 0; i < opct; i++) {
 		this = optab + i;
-		if (this->fun == -1) {	/* generic opcode */
-			work[0] = '\0';
-			if (this->opcode = lastp)
-				fprintf(ofp, ",\n");
-			fprintf(ofp, "\t/* %-10s %d */\n", this->name, lastp);
-			for (j = 0; j < opct; j++) {
-				that = optab + j;
-				if (that->gen != i || that->fun == -1)
-					continue;
-				/* remember first of each name */
-				if(strcmp(work, that->name)) {
-					k = j;
-					l = lastp;
-					strcpy(work, that->name);
-				}
-				fprintf(ofp,
-					"\t0x%04x, %20s,\t/* %-10s %d */\n",
-					that->opcode & 0xffff,
-					funtab[that->fun].name,
-					that->name,
-					lastp);
-				lastp += 2;
+		if (this->fun != -1)	/* non generic opcode */
+			continue;
+
+		work[0] = '\0';
+		this->opcode = lastp;
+
+		fputc('\n', ofp);
+		for (j = 0; j < opct; j++) {
+			that = optab + j;
+			if (that->gen != i || that->fun == -1)
+				continue;
+			that->lineno = 0;
+			/* remember first of each name */
+			if(strcmp(work, that->name)) {
+				k = j;
+				optab[k].lineno = l = lastp;
+				strcpy(work, that->name);
 			}
-			if (work[0])	/* mark last name in generic */
-				optab[k].lineno = l;
-			fprintf(ofp, "\t-1");
+			fprintf(ofp,
+				"\t{ 0x%04x, %21s },\t/* %-10s %d */\n",
+				that->opcode & 0xffff,
+				funtab[that->fun].name,
+				that->name,
+				lastp);
 			lastp++;
 		}
 	}
+	fputc('\n', ofp);
 
 	/* do non generic opcodes */
 	for (i = 0; i < opct; i++) {
@@ -828,9 +866,8 @@ outData()
 				this->opcode = this->lineno;
 				continue;
 			}
-			if (k = lastp)	/* save lastp */
-				fprintf(ofp, ",\n");
-			for (j = i; j < opct; j++) {
+			k = lastp;	/* save lastp */
+			for (j = i; j < opct;) {
 				that = optab + j;
 				if (strcmp(this->name, that->name))
 					break;
@@ -841,19 +878,18 @@ outData()
 					break;
 				}
 				fprintf(ofp,
-					"\t0x%04x, %20s,\t/* %-10s %d */\n",
+				   "\t{ 0x%04x, %21s }%s\t/* %-10s %d */\n",
 					that->opcode & 0xffff,
 					funtab[that->fun].name,
+					((++j != opct) ? "," : ""),
 					that->name,
 					lastp);
-				lastp += 2;
+				lastp++;
 			}
-			fprintf(ofp, "\t-1");
-			lastp++;
 			this->opcode = k;
 		}
 	}
-	fprintf(ofp, "\n};\n\n");
+	fprintf(ofp, "};\n\n");
 
 	free(funtab);
 
@@ -917,17 +953,18 @@ outData()
 		if (j < 0 || j > opct) {
 			errors++;
 			fprintf(stderr, "Unplaned hole in table");
-			fprintf(ofp, "\t{-1, 0, 0, 0 }, /* JUNK */\n");
+			fprintf(ofp, "\t{-1, 0, 0, 0, 0 }, /* JUNK */\n");
 			continue;
 		}
 		this = optab + j;
 
 		memcpy(work, allntab + this->pt, this->len);
 		work[this->len] = '\0';
-		fprintf(ofp, "\t{%4d, %4d, %2d, %4d }%c /* %-12s %d */\n",
+		fprintf(ofp, "\t{%4d, %4d, %2d, %2d, %4d }%c /* %-12s %d */\n",
 			((this->hash < 0) ? -1 : this->hash),
 			this->pt,
 			this->len,
+			this->count,	/* entries on pref table */
 			this->opcode,	/* entry on pref table */
 			((i == nameCt) ? ' ' : ','),
 			work,
